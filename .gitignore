@@ -1,0 +1,7 @@
+twmailer-server
+twmailer-client
+*.o
+mailspool/
+*.pem
+*.key
+*.DS_Store
