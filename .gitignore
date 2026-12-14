@@ -5,3 +5,4 @@ mailspool/
 *.pem
 *.key
 *.DS_Store
+twmailer/practice/lines
