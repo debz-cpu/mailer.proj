@@ -15,6 +15,7 @@
 #include <vector>
 #include <dirent.h>
 #include <algorithm>
+#include <ldap.h> // LDAP login against the FH directory
 
 ////////////////////////////////////////////////
 /*Global variables to handle the socket and the abort signal*/
@@ -37,12 +38,15 @@ bool ensureDir(const std::string &path);
 bool saveMail(const std::string &folder, const std::string &content);
 std::vector<int> getMailNumbers(const std::string &folder);
 bool getMailPath(const std::string &username, const std::string &numberText, std::string &filePath);
+bool ldapLogin(const std::string &username, const std::string &password);
+
 
 // command handlers
-void handleSend(int sock);
-void handleList(int sock);
-void handleRead(int sock);
-void handleDel(int sock);
+void handleSend(int sock, const std::string &sender);
+void handleList(int sock, const std::string &username);
+void handleRead(int sock, const std::string &username);
+void handleDel(int sock, const std::string &username);
+void handleLogin(int sock, std::string &loggedInUser);
 
 int main(int argc, char *argv[])
 {
@@ -282,6 +286,57 @@ bool isValidNumber(const std::string &text)
 }
 
 ///////////////////////////////////////////////////////////////
+// LDAP LOGIN: asks the FH directory whether username + password are correct
+// (based on the teacher's myldap.cpp, without the search part)
+bool ldapLogin(const std::string &username, const std::string &password)
+{
+   // never trust the client:
+   // - only a-z0-9, max 8 -> no strange characters in the DN (LDAP injection)
+   // - empty password = "anonymous bind" -> LDAP would answer SUCCESS!
+   if (!isValidUsername(username) || password.empty())
+   {
+      return false;
+   }
+
+   // 1. create the LDAP handle (no network traffic yet)
+   LDAP *ldapHandle = NULL;
+   if (ldap_initialize(&ldapHandle, "ldap://ldap.technikum-wien.at:389") != LDAP_SUCCESS)
+   {
+      fprintf(stderr, "ldap_initialize failed\n");
+      return false;
+   }
+
+   // 2. LDAP version 3 + switch the connection to TLS (password encrypted on the way)
+   int version = LDAP_VERSION3;
+   if (ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION, &version) != LDAP_OPT_SUCCESS ||
+       ldap_start_tls_s(ldapHandle, NULL, NULL) != LDAP_SUCCESS)
+   {
+      fprintf(stderr, "LDAP setup / TLS failed\n");
+      ldap_unbind_ext_s(ldapHandle, NULL, NULL);
+      return false;
+   }
+
+   // 3. bind = log in as this user. Success = password is correct.
+   std::string bindDn = "uid=" + username + ",ou=people,dc=technikum-wien,dc=at";
+   BerValue cred;
+   cred.bv_val = (char *)password.c_str();
+   cred.bv_len = password.size();
+
+   int rc = ldap_sasl_bind_s(ldapHandle, bindDn.c_str(), LDAP_SASL_SIMPLE, &cred, NULL, NULL, NULL);
+
+   // 4. always close the connection (also on wrong password)
+   ldap_unbind_ext_s(ldapHandle, NULL, NULL);
+
+   if (rc != LDAP_SUCCESS)
+   {
+      fprintf(stderr, "LDAP bind for '%s' failed: %s\n", username.c_str(), ldap_err2string(rc));
+      return false;
+   }
+   return true;
+}
+
+
+///////////////////////////////////////////////////////////////
 // Creates ONE folder with permission 0700 (only the server user).
 // "Already exists" (EEXIST) is fine and counts as success.
 bool ensureDir(const std::string &path)
@@ -393,17 +448,41 @@ bool getMailPath(const std::string &username, const std::string &numberText, std
 }
 
 ///////////////////////////////////////////////////////////////
-// SEND: <sender> <receiver> <subject> <body lines> "."
-void handleSend(int sock)
+// LOGIN: <username> <password>  ->  OK / ERR
+void handleLogin(int sock, std::string &loggedInUser)
+{
+   // read both lines first, so the protocol stays in sync even on error
+   std::string username, password;
+   if (!readline(sock, username))
+   {
+      return;
+   }
+   if (!readline(sock, password))
+   {
+      return;
+   }
+
+   if (ldapLogin(username, password))
+   {
+      loggedInUser = username; // remember who this client is (session)
+      printf("LOGIN ok: '%s'\n", username.c_str());
+      sendAnswer(sock, "OK\n");
+   }
+   else
+   {
+      printf("LOGIN failed: '%s'\n", username.c_str());
+      sendAnswer(sock, "ERR\n");
+   }
+}
+
+///////////////////////////////////////////////////////////////
+// SEND: <receiver> <subject> <body lines> "."  (sender = logged-in user)
+void handleSend(int sock, const std::string &sender)
 {
    // ----- 1. read the whole mail until the line "." -----
    // (always read everything first, otherwise leftover lines
    //  would be treated as commands)
-   std::string sender, receiver, subject;
-   if (!readline(sock, sender))
-   {
-      return;
-   }
+   std::string receiver, subject;
    if (!readline(sock, receiver))
    {
       return;
@@ -467,15 +546,9 @@ void handleSend(int sock)
 }
 
 ///////////////////////////////////////////////////////////////
-// LIST: <username>  ->  <count> + one subject per line
-void handleList(int sock)
+// LIST  ->  <count> + one subject per line (inbox of the logged-in user)
+void handleList(int sock, const std::string &username)
 {
-   std::string username;
-   if (!readline(sock, username))
-   {
-      return;
-   }
-
    // invalid name -> no mails (spec: 0 if user unknown)
    if (!isValidUsername(username))
    {
@@ -514,15 +587,11 @@ void handleList(int sock)
 }
 
 ///////////////////////////////////////////////////////////////
-// READ: <username> <message-number>  ->  OK + whole mail + "." / ERR
-void handleRead(int sock)
+// READ: <message-number>  ->  OK + whole mail + "." / ERR
+void handleRead(int sock, const std::string &username)
 {
-   // read both lines first, so the protocol stays in sync even on error
-   std::string username, numberText;
-   if (!readline(sock, username))
-   {
-      return;
-   }
+   // read the number line first, so the protocol stays in sync even on error
+   std::string numberText;
    if (!readline(sock, numberText))
    {
       return;
@@ -554,16 +623,12 @@ void handleRead(int sock)
 }
 
 ///////////////////////////////////////////////////////////////
-// DEL: <username> <message-number>  ->  OK / ERR
+// DEL: <message-number>  ->  OK / ERR
 // Deletes only the receiver's inbox copy; the sender's sent copy stays.
-void handleDel(int sock)
+void handleDel(int sock, const std::string &username)
 {
-   // read both lines first, so the protocol stays in sync even on error
-   std::string username, numberText;
-   if (!readline(sock, username))
-   {
-      return;
-   }
+   // read the number line first, so the protocol stays in sync even on error
+   std::string numberText;
    if (!readline(sock, numberText))
    {
       return;
@@ -592,6 +657,7 @@ void *clientCommunication(void *data)
 {
    int *current_socket = (int *)data;
    std::string line;
+   std::string loggedInUser; // empty = not logged in yet (one per client, NOT global -> threads later)
 
    do
    {
@@ -606,31 +672,38 @@ void *clientCommunication(void *data)
       {
          break;
       }
+      else if (line == "LOGIN")
+      {
+         handleLogin(*current_socket, loggedInUser);
+      }
+      else if (loggedInUser.empty())
+      {
+         // everything except LOGIN and QUIT needs a login first
+         printf("Command '%s' rejected: not logged in\n", line.c_str());
+         sendAnswer(*current_socket, "ERR\n");
+      }
       else if (line == "SEND")
       {
-         handleSend(*current_socket);
+         handleSend(*current_socket, loggedInUser);
       }
       else if (line == "LIST")
       {
-         handleList(*current_socket);
+         handleList(*current_socket, loggedInUser);
       }
       else if (line == "READ")
       {
-         handleRead(*current_socket);
+         handleRead(*current_socket, loggedInUser);
       }
       else if (line == "DEL")
       {
-         handleDel(*current_socket);
+         handleDel(*current_socket, loggedInUser);
       }
       else
       {
          printf("Unknown command: %s\n", line.c_str());
-         if (send(*current_socket, "ERR\n", 4, 0) == -1)
-         {
-            perror("send answer failed");
-            return NULL;
-         }
+         sendAnswer(*current_socket, "ERR\n");
       }
+      
    } while (!abortRequested);
 
    // closes/frees the descriptor if not already

@@ -1,7 +1,7 @@
 // twmailer-client
 // Usage: ./twmailer-client <ip> <port>
 //
-// Reads commands from the keyboard (SEND, LIST, READ, DEL, QUIT),
+// Reads commands from the keyboard (LOGIN, SEND, LIST, READ, DEL, QUIT),
 // asks the user for the needed fields, sends them to the server
 // line by line and prints the server's answer.
 
@@ -14,6 +14,7 @@
 #include <netinet/in.h>   // sockaddr_in, htons
 #include <arpa/inet.h>    // inet_pton
 #include <unistd.h>       // close
+#include <termios.h>      // tcgetattr, tcsetattr: hide the password while typing
 
 ////////////////////////////////////////////////
 // helpers
@@ -21,8 +22,10 @@ bool readline(int sock, std::string &line);
 bool sendLine(int sock, const std::string &text);
 bool askLine(const std::string &prompt, std::string &input);
 bool isAllDigits(const std::string &text);
+bool askPassword(const std::string &prompt, std::string &password);
 
 // command handlers (return false if the connection to the server is lost)
+bool doLogin(int sock, bool &loggedIn);
 bool doSend(int sock);
 bool doList(int sock);
 bool doRead(int sock);
@@ -85,9 +88,10 @@ int main(int argc, char *argv[])
       return EXIT_FAILURE;
    }
    std::cout << "Connected to " << ip << ":" << port << "\n";
-   std::cout << "Commands: SEND, LIST, READ, DEL, QUIT\n";
+   std::cout << "Commands: LOGIN, SEND, LIST, READ, DEL, QUIT\n";
 
    // ===== Step C4: command loop =====
+   bool loggedIn = false; // true after a successful LOGIN (server keeps the real session)
    while (true)
    {
       std::string command;
@@ -103,7 +107,17 @@ int main(int argc, char *argv[])
       }
 
       bool connectionOk = true;
-      if (command == "SEND")
+      if (command == "LOGIN")
+      {
+         connectionOk = doLogin(sock, loggedIn);
+      }
+      else if (!loggedIn && (command == "SEND" || command == "LIST" ||
+                             command == "READ" || command == "DEL"))
+      {
+         // checked locally, nothing is sent -> client and server stay in sync
+         std::cout << "Please LOGIN first.\n";
+      }
+      else if (command == "SEND")
       {
          connectionOk = doSend(sock);
       }
@@ -122,7 +136,7 @@ int main(int argc, char *argv[])
       else
       {
          // checked locally, nothing is sent to the server
-         std::cout << "Unknown command. Use SEND, LIST, READ, DEL or QUIT.\n";
+         std::cout << "Unknown command. Use LOGIN, SEND, LIST, READ, DEL or QUIT.\n";
       }
 
       if (!connectionOk)
@@ -202,6 +216,34 @@ bool askLine(const std::string &prompt, std::string &input)
 }
 
 /////////////////////////////////////////////////////////
+// Reads a password from the keyboard WITHOUT showing it on screen.
+// Idea from the teacher's mypw.cpp (termios), simplified:
+// echo off -> read the line -> echo back on.
+bool askPassword(const std::string &prompt, std::string &password)
+{
+   std::cout << prompt << std::flush;
+
+   // only possible if the input is a real terminal (not a pipe like printf | ...)
+   struct termios oldSettings, newSettings;
+   bool isTerminal = (tcgetattr(STDIN_FILENO, &oldSettings) == 0);
+   if (isTerminal)
+   {
+      newSettings = oldSettings;
+      newSettings.c_lflag &= ~ECHO; // typed characters are no longer shown
+      tcsetattr(STDIN_FILENO, TCSANOW, &newSettings);
+   }
+
+   bool ok = (bool)std::getline(std::cin, password);
+
+   if (isTerminal)
+   {
+      tcsetattr(STDIN_FILENO, TCSANOW, &oldSettings); // ALWAYS switch echo back on
+   }
+   std::cout << "\n"; // Enter was not shown either -> new line ourselves
+   return ok;
+}
+
+/////////////////////////////////////////////////////////
 // true if the text is not empty and contains only digits 0-9
 bool isAllDigits(const std::string &text)
 {
@@ -220,17 +262,38 @@ bool isAllDigits(const std::string &text)
 }
 
 /////////////////////////////////////////////////////////
-// SEND: asks for sender, receiver, subject and the message,
+// LOGIN: asks for FH username + password (hidden), prints OK / ERR.
+bool doLogin(int sock, bool &loggedIn)
+{
+   std::string username, password;
+   askLine("Username: ", username);
+   askPassword("Password: ", password);
+
+   if (!sendLine(sock, "LOGIN") || !sendLine(sock, username) || !sendLine(sock, password))
+   {
+      return false;
+   }
+
+   std::string answer;
+   if (!readline(sock, answer))
+   {
+      return false;
+   }
+   std::cout << "<< " << answer << "\n";
+   loggedIn = (answer == "OK"); // remember the result for the command check
+   return true;
+}
+
+/////////////////////////////////////////////////////////
+// SEND: asks for receiver, subject and the message (sender = logged-in user),
 // sends everything and prints the server's answer (OK / ERR).
 bool doSend(int sock)
 {
-   std::string sender, receiver, subject;
-   askLine("Sender: ", sender);
+   std::string receiver, subject;
    askLine("Receiver: ", receiver);
    askLine("Subject: ", subject);
 
-   if (!sendLine(sock, "SEND") || !sendLine(sock, sender) ||
-       !sendLine(sock, receiver) || !sendLine(sock, subject))
+   if (!sendLine(sock, "SEND") || !sendLine(sock, receiver) || !sendLine(sock, subject))
    {
       return false;
    }
@@ -264,13 +327,10 @@ bool doSend(int sock)
 }
 
 /////////////////////////////////////////////////////////
-// LIST: asks for the username, prints the count and all subjects.
+// LIST: prints the count and all subjects of the logged-in user.
 bool doList(int sock)
 {
-   std::string username;
-   askLine("Username: ", username);
-
-   if (!sendLine(sock, "LIST") || !sendLine(sock, username))
+   if (!sendLine(sock, "LIST"))
    {
       return false;
    }
@@ -304,15 +364,14 @@ bool doList(int sock)
 }
 
 /////////////////////////////////////////////////////////
-// READ: asks for username and message number,
+// READ: asks for the message number,
 // prints the whole message (server ends it with a "." line).
 bool doRead(int sock)
 {
-   std::string username, number;
-   askLine("Username: ", username);
+   std::string number;
    askLine("Message number: ", number);
 
-   if (!sendLine(sock, "READ") || !sendLine(sock, username) || !sendLine(sock, number))
+   if (!sendLine(sock, "READ") || !sendLine(sock, number))
    {
       return false;
    }
@@ -346,14 +405,13 @@ bool doRead(int sock)
 }
 
 /////////////////////////////////////////////////////////
-// DEL: asks for username and message number, prints OK / ERR.
+// DEL: asks for the message number, prints OK / ERR.
 bool doDel(int sock)
 {
-   std::string username, number;
-   askLine("Username: ", username);
+   std::string number;
    askLine("Message number: ", number);
 
-   if (!sendLine(sock, "DEL") || !sendLine(sock, username) || !sendLine(sock, number))
+   if (!sendLine(sock, "DEL") || !sendLine(sock, number))
    {
       return false;
    }
