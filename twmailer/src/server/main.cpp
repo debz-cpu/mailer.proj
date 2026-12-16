@@ -15,7 +15,10 @@
 #include <vector>
 #include <dirent.h>
 #include <algorithm>
+#include <climits>
 #include <ldap.h> // LDAP login against the FH directory
+
+#include "../common/network.h"
 
 ////////////////////////////////////////////////
 /*Global variables to handle the socket and the abort signal*/
@@ -58,21 +61,10 @@ int main(int argc, char *argv[])
       return EXIT_FAILURE;
    }
 
-   // convert port text -> number
-   int port;
-   try
+   const int port = parsePort(argv[1]);
+   if (port == -1)
    {
-      port = std::stoi(argv[1]);
-   }
-   catch (const std::exception &)
-   {
-      std::cerr << "Error: port must be a number, got: " << argv[1] << "\n";
-      return EXIT_FAILURE;
-   }
-
-   if (port < 1 || port > 65535)
-   {
-      std::cerr << "Error: port must be between 1 and 65535\n";
+      std::cerr << "Error: expected a port from 1 to 65535, got: " << argv[1] << "\n";
       return EXIT_FAILURE;
    }
    spoolDir = argv[2];
@@ -257,9 +249,10 @@ bool isValidUsername(const std::string &name)
 // Sends a text to the client and reports an error if it fails.
 void sendAnswer(int sock, const std::string &text)
 {
-   if (send(sock, text.c_str(), text.size(), 0) == -1)
+   if (!sendAll(sock, text))
    {
       perror("send answer failed");
+      shutdown(sock, SHUT_RDWR);
    }
 }
 
@@ -338,52 +331,84 @@ bool ldapLogin(const std::string &username, const std::string &password)
 
 ///////////////////////////////////////////////////////////////
 // Creates ONE folder with permission 0700 (only the server user).
-// "Already exists" (EEXIST) is fine and counts as success.
+// An existing directory also counts as success.
 bool ensureDir(const std::string &path)
 {
-   if (mkdir(path.c_str(), 0700) == -1 && errno != EEXIST)
+   if (mkdir(path.c_str(), 0700) == 0)
    {
-      perror(("mkdir failed: " + path).c_str());
-      return false;
+      return true;
    }
-   return true;
+   if (errno == EEXIST)
+   {
+      struct stat info{};
+      if (stat(path.c_str(), &info) == 0)
+      {
+         if (S_ISDIR(info.st_mode))
+         {
+            return true;
+         }
+         errno = ENOTDIR;
+      }
+   }
+   perror(("mkdir failed: " + path).c_str());
+   return false;
 }
 
 ///////////////////////////////////////////////////////////////
 // Saves a mail as a new numbered file (1, 2, 3, ...) in the given folder.
 bool saveMail(const std::string &folder, const std::string &content)
 {
-   // find the first free file number
-   int i = 1;
-   std::string filePath;
-   while (true)
+   // Keep incomplete writes out of LIST and READ.
+   std::string temporaryPath = folder + "/.mail-XXXXXX";
+   const int fd = mkstemp(&temporaryPath[0]);
+   if (fd == -1)
    {
-      filePath = folder + "/" + std::to_string(i);
-      std::ifstream test(filePath);
-      if (!test)
+      perror(("create mail file failed: " + folder).c_str());
+      return false;
+   }
+
+   FILE *out = fdopen(fd, "wb");
+   if (out == nullptr)
+   {
+      perror(("open mail file failed: " + temporaryPath).c_str());
+      close(fd);
+      unlink(temporaryPath.c_str());
+      return false;
+   }
+   const bool written = fwrite(content.data(), 1, content.size(), out) == content.size();
+   const bool closed = fclose(out) == 0;
+   if (!written || !closed)
+   {
+      fprintf(stderr, "Could not write complete mail in %s\n", folder.c_str());
+      unlink(temporaryPath.c_str());
+      return false;
+   }
+
+   // Publish at the first free number without replacing any existing mail.
+   bool saved = false;
+   for (std::size_t number = 1; number <= INT_MAX; ++number)
+   {
+      const std::string filePath = folder + "/" + std::to_string(number);
+      if (link(temporaryPath.c_str(), filePath.c_str()) == 0)
       {
-         break; // file does not exist yet -> this number is free
+         saved = true;
+         break;
       }
-      i++;
+      if (errno != EEXIST)
+      {
+         perror(("publish mail file failed: " + filePath).c_str());
+         break;
+      }
+      if (number == INT_MAX)
+      {
+         fprintf(stderr, "No free mail number in %s\n", folder.c_str());
+      }
    }
-
-   // write the mail into the new file
-   std::ofstream out(filePath);
-   if (!out)
+   if (unlink(temporaryPath.c_str()) == -1)
    {
-      perror(("open mail file failed: " + filePath).c_str());
-      return false;
+      perror(("remove temporary mail file failed: " + temporaryPath).c_str());
    }
-   out << content;
-   out.close();
-
-   // check that writing really worked (e.g. disk full)
-   if (!out)
-   {
-      perror(("write mail file failed: " + filePath).c_str());
-      return false;
-   }
-   return true;
+   return saved;
 }
 
 ///////////////////////////////////////////////////////////////
@@ -476,6 +501,62 @@ void handleLogin(int sock, std::string &loggedInUser)
 }
 
 ///////////////////////////////////////////////////////////////
+// The subject limit counts UTF-8 code points, not bytes.
+bool isValidSubject(const std::string &subject)
+{
+   std::size_t characters = 0;
+   for (std::size_t offset = 0; offset < subject.size();)
+   {
+      const auto first = static_cast<unsigned char>(subject[offset]);
+      std::size_t bytes;
+      if (first > 0 && first <= 0x7f)
+      {
+         bytes = 1;
+      }
+      else if (first >= 0xc2 && first <= 0xdf)
+      {
+         bytes = 2;
+      }
+      else if (first >= 0xe0 && first <= 0xef)
+      {
+         bytes = 3;
+      }
+      else if (first >= 0xf0 && first <= 0xf4)
+      {
+         bytes = 4;
+      }
+      else
+      {
+         return false;
+      }
+      if (bytes > subject.size() - offset || ++characters > 80)
+      {
+         return false;
+      }
+      for (std::size_t index = 1; index < bytes; ++index)
+      {
+         const auto next = static_cast<unsigned char>(subject[offset + index]);
+         if ((next & 0xc0) != 0x80)
+         {
+            return false;
+         }
+      }
+      if (bytes >= 3)
+      {
+         const auto second = static_cast<unsigned char>(subject[offset + 1]);
+         // Exclude overlong sequences, surrogates and values above U+10FFFF.
+         if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+             (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
+         {
+            return false;
+         }
+      }
+      offset += bytes;
+   }
+   return true;
+}
+
+///////////////////////////////////////////////////////////////
 // SEND: <receiver> <subject> <body lines> "."  (sender = logged-in user)
 void handleSend(int sock, const std::string &sender)
 {
@@ -508,9 +589,9 @@ void handleSend(int sock, const std::string &sender)
    }
 
    // ----- 2. validate (never trust the client) -----
-   if (!isValidUsername(sender) || !isValidUsername(receiver) || subject.size() > 80)
+   if (!isValidUsername(sender) || !isValidUsername(receiver) || !isValidSubject(subject))
    {
-      printf("SEND rejected: sender='%s' receiver='%s' subject length=%zu\n",
+      printf("SEND rejected: sender='%s' receiver='%s' subject bytes=%zu\n",
              sender.c_str(), receiver.c_str(), subject.size());
       sendAnswer(sock, "ERR\n");
       return;
@@ -523,21 +604,25 @@ void handleSend(int sock, const std::string &sender)
    std::string senderSent = senderDir + "/sent";
 
    if (!ensureDir(spoolDir) ||
-       !ensureDir(receiverDir) || !ensureDir(receiverInbox) ||
-       !ensureDir(senderDir) || !ensureDir(senderSent))
+       !ensureDir(receiverDir) || !ensureDir(receiverInbox))
    {
       sendAnswer(sock, "ERR\n");
       return;
    }
 
-   // ----- 4. save: receiver's inbox + copy in sender's sent folder -----
+   // ----- 4. save to the receiver's inbox, then try the optional sent copy -----
    // file content = same order as the protocol, so READ can send it back as is
    std::string mailContent = sender + "\n" + receiver + "\n" + subject + "\n" + body;
 
-   if (!saveMail(receiverInbox, mailContent) || !saveMail(senderSent, mailContent))
+   if (!saveMail(receiverInbox, mailContent))
    {
       sendAnswer(sock, "ERR\n");
       return;
+   }
+   if (!ensureDir(senderDir) || !ensureDir(senderSent) || !saveMail(senderSent, mailContent))
+   {
+      fprintf(stderr, "Mail delivered to '%s', but the sent copy for '%s' could not be saved\n",
+              receiver.c_str(), sender.c_str());
    }
 
    // no body in the log: mail content is private

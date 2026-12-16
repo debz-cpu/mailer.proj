@@ -16,6 +16,8 @@
 #include <unistd.h>       // close
 #include <termios.h>      // tcgetattr, tcsetattr: hide the password while typing
 
+#include "../common/network.h"
+
 ////////////////////////////////////////////////
 // helpers
 bool readline(int sock, std::string &line);
@@ -43,19 +45,10 @@ int main(int argc, char *argv[])
 
    std::string ip = argv[1];
 
-   int port;
-   try
+   const int port = parsePort(argv[2]);
+   if (port == -1)
    {
-      port = std::stoi(argv[2]);
-   }
-   catch (const std::exception &)
-   {
-      std::cerr << "Error: port must be a number, got: " << argv[2] << "\n";
-      return EXIT_FAILURE;
-   }
-   if (port < 1 || port > 65535)
-   {
-      std::cerr << "Error: port must be between 1 and 65535\n";
+      std::cerr << "Error: expected a port from 1 to 65535, got: " << argv[2] << "\n";
       return EXIT_FAILURE;
    }
 
@@ -187,17 +180,10 @@ bool readline(int sock, std::string &line)
 // so we loop until everything is sent.
 bool sendLine(int sock, const std::string &text)
 {
-   std::string data = text + "\n";
-   size_t sent = 0;
-   while (sent < data.size())
+   if (!sendAll(sock, text + "\n"))
    {
-      ssize_t n = send(sock, data.c_str() + sent, data.size() - sent, 0);
-      if (n == -1)
-      {
-         perror("send");
-         return false;
-      }
-      sent += n;
+      perror("send");
+      return false;
    }
    return true;
 }
@@ -387,8 +373,18 @@ bool doRead(int sock)
       return true; // ERR: nothing more follows
    }
 
-   // print every line until the end marker "."
    std::string line;
+   // Sender, receiver and subject are always present. A subject may be ".".
+   for (int field = 0; field < 3; ++field)
+   {
+      if (!readline(sock, line))
+      {
+         return false;
+      }
+      std::cout << "   " << line << "\n";
+   }
+
+   // Only the message body is terminated by a line containing ".".
    while (true)
    {
       if (!readline(sock, line))
