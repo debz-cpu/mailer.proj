@@ -15,11 +15,12 @@
 #include <arpa/inet.h>    // inet_pton
 #include <unistd.h>       // close
 #include <termios.h>      // tcgetattr, tcsetattr: hide the password while typing
-
-#include "../common/network.h"
+#include <cerrno>         // errno, EINTR
+#include <stdexcept>      // exceptions thrown by std::stoi
 
 ////////////////////////////////////////////////
 // helpers
+int parsePort(const char *text);
 bool readline(int sock, std::string &line);
 bool sendLine(int sock, const std::string &text);
 bool askLine(const std::string &prompt, std::string &input);
@@ -144,6 +145,25 @@ int main(int argc, char *argv[])
    return EXIT_SUCCESS;
 }
 
+int parsePort(const char *text)
+{
+   const std::string input(text);
+   std::size_t parsed = 0;
+   try
+   {
+      const int port = std::stoi(input, &parsed);
+      if (parsed == input.size() && port >= 1 && port <= 65535)
+      {
+         return port;
+      }
+   }
+   catch (const std::logic_error &)
+   {
+      // stoi could not read an int.
+   }
+   return -1;
+}
+
 /////////////////////////////////////////////////////////
 // Reads ONE line from the socket, byte by byte, until '\n'.
 // Same function as in the server: TCP is a byte stream without message borders.
@@ -155,6 +175,10 @@ bool readline(int sock, std::string &line)
    {
       char c;
       ssize_t n = recv(sock, &c, 1, 0);
+      if (n == -1 && errno == EINTR)
+      {
+         continue;
+      }
       if (n <= 0)
       {
          return false;
@@ -180,10 +204,25 @@ bool readline(int sock, std::string &line)
 // so we loop until everything is sent.
 bool sendLine(int sock, const std::string &text)
 {
-   if (!sendAll(sock, text + "\n"))
+   const std::string data = text + "\n";
+   std::size_t sent = 0;
+   while (sent < data.size())
    {
-      perror("send");
-      return false;
+      const ssize_t count = send(sock, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+      if (count < 0 && errno == EINTR)
+      {
+         continue;
+      }
+      if (count <= 0)
+      {
+         if (count == 0)
+         {
+            errno = EPIPE;
+         }
+         perror("send");
+         return false;
+      }
+      sent += count;
    }
    return true;
 }

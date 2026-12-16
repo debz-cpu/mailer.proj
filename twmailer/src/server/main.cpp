@@ -15,22 +15,49 @@
 #include <vector>
 #include <dirent.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
+#include <ctime>
+#include <functional>
 #include <ldap.h> // LDAP login against the FH directory
+#include <list>
+#include <map>
+#include <mutex>
+#include <poll.h>
+#include <sstream>
+#include <stdexcept>
+#include <sys/signalfd.h>
+#include <sys/time.h>
+#include <thread>
 
-#include "../common/network.h"
-
-////////////////////////////////////////////////
-/*Global variables to handle the socket and the abort signal*/
-////////////////////////////////////////////////
-int abortRequested = 0;
-int create_socket = -1;
-int new_socket = -1;
 std::string spoolDir;
+std::mutex mailStoreMutex;
 
-////////////////////////////////////////////////
-void *clientCommunication(void *data);
-void signalHandler(int sig);
+const int maxLoginFailures = 3;
+const std::time_t blacklistSeconds = 60;
+const char *const blacklistFileName = "/.login-blacklist";
+std::array<std::mutex, 32> loginIpMutexes;
+std::mutex loginStateMutex;
+std::map<std::pair<std::string, std::string>, int> loginFailures;
+std::map<std::string, std::time_t> blacklistedIps;
+
+struct ClientWorker
+{
+   explicit ClientWorker(int connectedSocket) : socket(connectedSocket) {}
+   const int socket;
+   std::atomic<bool> finished{false};
+   std::thread thread;
+};
+
+enum class LoginResult { accepted, rejected, unavailable };
+
+int parsePort(const char *text);
+int openStopSignal();
+int openListeningSocket(int port);
+int serveClients(int listeningSocket, int stopSignal);
+void runClientThread(ClientWorker &worker, const std::string &clientIp);
+void clientCommunication(int sock, const std::string &clientIp);
 
 // helpers
 bool readline(int sock, std::string &line);
@@ -39,17 +66,16 @@ bool isValidUsername(const std::string &name);
 bool isValidNumber(const std::string &text);
 bool ensureDir(const std::string &path);
 bool saveMail(const std::string &folder, const std::string &content);
+bool loadBlacklist();
 std::vector<int> getMailNumbers(const std::string &folder);
 bool getMailPath(const std::string &username, const std::string &numberText, std::string &filePath);
-bool ldapLogin(const std::string &username, const std::string &password);
-
 
 // command handlers
 void handleSend(int sock, const std::string &sender);
 void handleList(int sock, const std::string &username);
 void handleRead(int sock, const std::string &username);
 void handleDel(int sock, const std::string &username);
-void handleLogin(int sock, std::string &loggedInUser);
+void handleLogin(int sock, const std::string &clientIp, std::string &loggedInUser);
 
 int main(int argc, char *argv[])
 {
@@ -69,134 +95,222 @@ int main(int argc, char *argv[])
    }
    spoolDir = argv[2];
 
-   socklen_t addrlen;
-   struct sockaddr_in address, cliaddress;
-   int reuseValue = 1;
-
-   ////////////////////////////////////////////////////////////////////////////
-   // SIGNAL HANDLER
-   // SIGINT (Interrup: ctrl+c)
-   // https://man7.org/linux/man-pages/man2/signal.2.html
-
-   if (signal(SIGINT, signalHandler) == SIG_ERR)
+   if (!ensureDir(spoolDir) || !loadBlacklist())
    {
-      perror("signal can not be registered");
       return EXIT_FAILURE;
    }
 
-   ////////////////////////////////////////////////////////////////////////////
-   // CREATE A SOCKET
-   // https://man7.org/linux/man-pages/man2/socket.2.html
-   // https://man7.org/linux/man-pages/man7/ip.7.html
-   // https://man7.org/linux/man-pages/man7/tcp.7.html
-   // IPv4, TCP (connection oriented), IP (same as client)
-   if ((create_socket = socket(AF_INET, SOCK_STREAM, 0)) == -1)
+   const int stopSignal = openStopSignal();
+   if (stopSignal == -1)
    {
-      perror("Socket error"); // errno set by socket()
+      return EXIT_FAILURE;
+   }
+   const int listeningSocket = openListeningSocket(port);
+   if (listeningSocket == -1)
+   {
+      close(stopSignal);
       return EXIT_FAILURE;
    }
 
-   ////////////////////////////////////////////////////////////////////////////
-   // SET SOCKET OPTIONS
-   // https://man7.org/linux/man-pages/man2/setsockopt.2.html
-   // https://man7.org/linux/man-pages/man7/socket.7.html
-   // socket, level, optname, optvalue, optlen
-   if (setsockopt(create_socket,
-                  SOL_SOCKET,
-                  SO_REUSEADDR,
-                  &reuseValue,
-                  sizeof(reuseValue)) == -1)
-   {
-      perror("set socket options - reuseAddr");
-      return EXIT_FAILURE;
-   }
+   printf("TW-Mailer Pro waiting for connections on port %d...\n", port);
+   fflush(stdout);
+   const int result = serveClients(listeningSocket, stopSignal);
+   close(stopSignal);
+   return result;
+}
 
-   if (setsockopt(create_socket,
-                  SOL_SOCKET,
-                  SO_REUSEPORT,
-                  &reuseValue,
-                  sizeof(reuseValue)) == -1)
+int parsePort(const char *text)
+{
+   const std::string input(text);
+   std::size_t parsed = 0;
+   try
    {
-      perror("set socket options - reusePort");
-      return EXIT_FAILURE;
-   }
-
-   ////////////////////////////////////////////////////////////////////////////
-   // INIT ADDRESS
-   // Attention: network byte order => big endian
-   memset(&address, 0, sizeof(address));
-   address.sin_family = AF_INET;
-   address.sin_addr.s_addr = INADDR_ANY;
-   address.sin_port = htons(port);
-
-   ////////////////////////////////////////////////////////////////////////////
-   // ASSIGN AN ADDRESS WITH PORT TO SOCKET
-   if (bind(create_socket, (struct sockaddr *)&address, sizeof(address)) == -1)
-   {
-      perror("bind error");
-      return EXIT_FAILURE;
-   }
-   ///////////////////////////////////////////////////////////////////////////
-   // ALLOW CONNECTION ESTABLISHING
-   // Socket, Backlog (= count of waiting connections allowed)
-   if (listen(create_socket, 5) == -1)
-   {
-      perror("listen error");
-      return EXIT_FAILURE;
-   }
-
-   while (!abortRequested)
-   {
-      /////////////////////////////////////////////////////////////////////////
-      // ignore errors here... because only information message
-      // https://linux.die.net/man/3/printf
-      printf("Waiting for connections...\n");
-
-      /////////////////////////////////////////////////////////////////////////
-      // ACCEPTS CONNECTION SETUP
-      // blocking, might have an accept-error on ctrl+c
-      addrlen = sizeof(struct sockaddr_in);
-      if ((new_socket = accept(create_socket,
-                               (struct sockaddr *)&cliaddress,
-                               &addrlen)) == -1)
+      const int port = std::stoi(input, &parsed);
+      if (parsed == input.size() && port >= 1 && port <= 65535)
       {
-         if (abortRequested)
+         return port;
+      }
+   }
+   catch (const std::logic_error &)
+   {
+      // stoi could not read an int.
+   }
+   return -1;
+}
+
+// Block stop signals before starting any workers so main handles them via poll.
+int openStopSignal()
+{
+   sigset_t signals;
+   sigemptyset(&signals);
+   sigaddset(&signals, SIGINT);
+   sigaddset(&signals, SIGTERM);
+   const int error = pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+   if (error != 0)
+   {
+      fprintf(stderr, "Cannot block stop signals: %s\n", strerror(error));
+      return -1;
+   }
+   const int stopSignal = signalfd(-1, &signals, SFD_CLOEXEC);
+   if (stopSignal == -1)
+   {
+      perror("signalfd");
+   }
+   return stopSignal;
+}
+
+int openListeningSocket(int port)
+{
+   // Only the listening socket is nonblocking, so accept cannot stall poll.
+   const int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+   if (listener == -1)
+   {
+      perror("socket");
+      return -1;
+   }
+   const int reuseAddress = 1;
+   if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuseAddress, sizeof(reuseAddress)) == -1)
+   {
+      perror("setsockopt SO_REUSEADDR");
+      close(listener);
+      return -1;
+   }
+
+   sockaddr_in address{};
+   address.sin_family = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_ANY);
+   address.sin_port = htons(static_cast<unsigned short>(port));
+   if (bind(listener, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == -1)
+   {
+      perror("bind");
+      close(listener);
+      return -1;
+   }
+   if (listen(listener, 5) == -1)
+   {
+      perror("listen");
+      close(listener);
+      return -1;
+   }
+   return listener;
+}
+
+int serveClients(int listeningSocket, int stopSignal)
+{
+   // Main owns the sockets and joins each thread before releasing its descriptor.
+   std::list<ClientWorker> workers;
+   int result = EXIT_SUCCESS;
+   while (true)
+   {
+      for (auto worker = workers.begin(); worker != workers.end();)
+      {
+         if (worker->finished)
          {
-            perror("accept error after aborted");
+            worker->thread.join();
+            close(worker->socket);
+            worker = workers.erase(worker);
          }
          else
          {
-            perror("accept error");
+            ++worker;
          }
+      }
+
+      pollfd events[] = {{listeningSocket, POLLIN, 0}, {stopSignal, POLLIN, 0}};
+      // Wake periodically to release completed workers even with no new clients.
+      const int ready = poll(events, 2, 200);
+      if (ready == -1)
+      {
+         if (errno == EINTR)
+         {
+            continue;
+         }
+         perror("poll");
+         result = EXIT_FAILURE;
+         break;
+      }
+      if (ready == 0)
+      {
+         continue;
+      }
+      if (events[1].revents & POLLIN)
+      {
+         break;
+      }
+      if ((events[0].revents | events[1].revents) & (POLLERR | POLLHUP | POLLNVAL))
+      {
+         fprintf(stderr, "Listening socket or stop signal is unavailable\n");
+         result = EXIT_FAILURE;
          break;
       }
 
-      /////////////////////////////////////////////////////////////////////////
-      // START CLIENT
-      // ignore printf error handling
-      printf("Client connected from %s:%d...\n",
-             inet_ntoa(cliaddress.sin_addr),
-             ntohs(cliaddress.sin_port));
-      clientCommunication(&new_socket); // returnValue can be ignored
-      new_socket = -1;
+      sockaddr_in peer{};
+      socklen_t addressLength = sizeof(peer);
+      const int clientSocket = accept4(listeningSocket, reinterpret_cast<sockaddr *>(&peer),
+                                       &addressLength, SOCK_CLOEXEC);
+      if (clientSocket == -1)
+      {
+         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
+         {
+            continue;
+         }
+         perror("accept");
+         result = EXIT_FAILURE;
+         break;
+      }
+
+      char peerIp[INET_ADDRSTRLEN];
+      if (inet_ntop(AF_INET, &peer.sin_addr, peerIp, sizeof(peerIp)) == nullptr)
+      {
+         perror("inet_ntop");
+         close(clientSocket);
+         continue;
+      }
+      auto worker = workers.end();
+      try
+      {
+         worker = workers.emplace(workers.end(), clientSocket);
+         worker->thread = std::thread(runClientThread, std::ref(*worker), std::string(peerIp));
+      }
+      catch (const std::exception &error)
+      {
+         fprintf(stderr, "Could not start client thread: %s\n", error.what());
+         if (worker != workers.end())
+         {
+            workers.erase(worker);
+         }
+         close(clientSocket);
+      }
    }
 
-   // frees the descriptor
-   if (create_socket != -1)
+   close(listeningSocket);
+   // Unblock recv/send even for clients that are still connected when we stop.
+   for (auto &worker : workers)
    {
-      if (shutdown(create_socket, SHUT_RDWR) == -1)
-      {
-         perror("shutdown create_socket");
-      }
-      if (close(create_socket) == -1)
-      {
-         perror("close create_socket");
-      }
-      create_socket = -1;
+      shutdown(worker.socket, SHUT_RDWR);
    }
-
-   return EXIT_SUCCESS;
+   for (auto &worker : workers)
+   {
+      worker.thread.join();
+      close(worker.socket);
+   }
+   return result;
 }
+
+void runClientThread(ClientWorker &worker, const std::string &clientIp)
+{
+   try
+   {
+      clientCommunication(worker.socket, clientIp);
+   }
+   catch (const std::exception &error)
+   {
+      fprintf(stderr, "Client thread for %s failed: %s\n", clientIp.c_str(), error.what());
+   }
+   shutdown(worker.socket, SHUT_RDWR);
+   worker.finished = true;
+}
+
 /////////////////////////////////////////////////////////
 bool readline(int sock, std::string &line)
 {
@@ -205,6 +319,10 @@ bool readline(int sock, std::string &line)
    {
       char c;
       ssize_t n = recv(sock, &c, 1, 0);
+      if (n == -1 && errno == EINTR)
+      {
+         continue;
+      }
       if (n <= 0)
       {
          return false;
@@ -246,6 +364,30 @@ bool isValidUsername(const std::string &name)
 }
 
 ///////////////////////////////////////////////////////////////
+bool sendAll(int sock, const std::string &text)
+{
+   std::size_t sent = 0;
+   while (sent < text.size())
+   {
+      const ssize_t count = send(sock, text.data() + sent, text.size() - sent, MSG_NOSIGNAL);
+      if (count < 0 && errno == EINTR)
+      {
+         continue;
+      }
+      if (count <= 0)
+      {
+         if (count == 0)
+         {
+            errno = EPIPE;
+         }
+         return false;
+      }
+      sent += count;
+   }
+   return true;
+}
+
+///////////////////////////////////////////////////////////////
 // Sends a text to the client and reports an error if it fails.
 void sendAnswer(int sock, const std::string &text)
 {
@@ -281,32 +423,27 @@ bool isValidNumber(const std::string &text)
 ///////////////////////////////////////////////////////////////
 // LDAP LOGIN: asks the FH directory whether username + password are correct
 // (based on the teacher's myldap.cpp, without the search part)
-bool ldapLogin(const std::string &username, const std::string &password)
+LoginResult ldapLogin(const std::string &username, const std::string &password)
 {
-   // never trust the client:
-   // - only a-z0-9, max 8 -> no strange characters in the DN (LDAP injection)
-   // - empty password = "anonymous bind" -> LDAP would answer SUCCESS!
-   if (!isValidUsername(username) || password.empty())
-   {
-      return false;
-   }
-
    // 1. create the LDAP handle (no network traffic yet)
    LDAP *ldapHandle = NULL;
    if (ldap_initialize(&ldapHandle, "ldap://ldap.technikum-wien.at:389") != LDAP_SUCCESS)
    {
       fprintf(stderr, "ldap_initialize failed\n");
-      return false;
+      return LoginResult::unavailable;
    }
 
-   // 2. LDAP version 3 + switch the connection to TLS (password encrypted on the way)
+   // 2. Limit network waits and use TLS before sending the password to LDAP.
    int version = LDAP_VERSION3;
+   timeval timeout{5, 0};
    if (ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION, &version) != LDAP_OPT_SUCCESS ||
+       ldap_set_option(ldapHandle, LDAP_OPT_NETWORK_TIMEOUT, &timeout) != LDAP_OPT_SUCCESS ||
+       ldap_set_option(ldapHandle, LDAP_OPT_TIMEOUT, &timeout) != LDAP_OPT_SUCCESS ||
        ldap_start_tls_s(ldapHandle, NULL, NULL) != LDAP_SUCCESS)
    {
       fprintf(stderr, "LDAP setup / TLS failed\n");
       ldap_unbind_ext_s(ldapHandle, NULL, NULL);
-      return false;
+      return LoginResult::unavailable;
    }
 
    // 3. bind = log in as this user. Success = password is correct.
@@ -320,12 +457,17 @@ bool ldapLogin(const std::string &username, const std::string &password)
    // 4. always close the connection (also on wrong password)
    ldap_unbind_ext_s(ldapHandle, NULL, NULL);
 
-   if (rc != LDAP_SUCCESS)
+   if (rc == LDAP_SUCCESS)
    {
-      fprintf(stderr, "LDAP bind for '%s' failed: %s\n", username.c_str(), ldap_err2string(rc));
-      return false;
+      return LoginResult::accepted;
    }
-   return true;
+   if (rc == LDAP_INVALID_CREDENTIALS || rc == LDAP_NO_SUCH_OBJECT ||
+       rc == LDAP_INAPPROPRIATE_AUTH)
+   {
+      return LoginResult::rejected;
+   }
+   fprintf(stderr, "LDAP bind for '%s' failed: %s\n", username.c_str(), ldap_err2string(rc));
+   return LoginResult::unavailable;
 }
 
 
@@ -355,22 +497,20 @@ bool ensureDir(const std::string &path)
 }
 
 ///////////////////////////////////////////////////////////////
-// Saves a mail as a new numbered file (1, 2, 3, ...) in the given folder.
-bool saveMail(const std::string &folder, const std::string &content)
+// Write a complete file before the caller makes it visible at its final path.
+bool writeTemporaryFile(std::string &temporaryPath, const std::string &content)
 {
-   // Keep incomplete writes out of LIST and READ.
-   std::string temporaryPath = folder + "/.mail-XXXXXX";
    const int fd = mkstemp(&temporaryPath[0]);
    if (fd == -1)
    {
-      perror(("create mail file failed: " + folder).c_str());
+      perror(("create temporary file failed: " + temporaryPath).c_str());
       return false;
    }
 
    FILE *out = fdopen(fd, "wb");
    if (out == nullptr)
    {
-      perror(("open mail file failed: " + temporaryPath).c_str());
+      perror(("open temporary file failed: " + temporaryPath).c_str());
       close(fd);
       unlink(temporaryPath.c_str());
       return false;
@@ -379,8 +519,20 @@ bool saveMail(const std::string &folder, const std::string &content)
    const bool closed = fclose(out) == 0;
    if (!written || !closed)
    {
-      fprintf(stderr, "Could not write complete mail in %s\n", folder.c_str());
+      fprintf(stderr, "Could not write complete file %s\n", temporaryPath.c_str());
       unlink(temporaryPath.c_str());
+      return false;
+   }
+   return true;
+}
+
+// Saves a mail as a new numbered file (1, 2, 3, ...) in the given folder.
+bool saveMail(const std::string &folder, const std::string &content)
+{
+   // Keep incomplete writes out of LIST and READ.
+   std::string temporaryPath = folder + "/.mail-XXXXXX";
+   if (!writeTemporaryFile(temporaryPath, content))
+   {
       return false;
    }
 
@@ -409,6 +561,126 @@ bool saveMail(const std::string &folder, const std::string &content)
       perror(("remove temporary mail file failed: " + temporaryPath).c_str());
    }
    return saved;
+}
+
+// On disk, one line per IP contains the absolute expiry in Unix seconds.
+bool loadBlacklist()
+{
+   const std::string path = spoolDir + blacklistFileName;
+   errno = 0;
+   std::ifstream input(path);
+   if (!input.is_open())
+   {
+      if (errno == ENOENT)
+      {
+         return true;
+      }
+      fprintf(stderr, "Cannot open the login blacklist: %s\n", path.c_str());
+      return false;
+   }
+
+   const std::time_t now = std::time(nullptr);
+   std::string line;
+   while (std::getline(input, line))
+   {
+      std::istringstream entry(line);
+      std::string ip, extra;
+      std::time_t expires = 0;
+      in_addr address{};
+      if (!(entry >> ip >> expires) || (entry >> extra) || expires <= 0 ||
+          inet_pton(AF_INET, ip.c_str(), &address) != 1)
+      {
+         fprintf(stderr, "Invalid entry in the login blacklist: %s\n", path.c_str());
+         return false;
+      }
+      if (expires > now)
+      {
+         blacklistedIps[ip] = expires;
+      }
+   }
+   if (input.bad() || !input.eof())
+   {
+      fprintf(stderr, "Could not read the login blacklist: %s\n", path.c_str());
+      return false;
+   }
+   return true;
+}
+
+// Called with loginStateMutex held so simultaneous bans cannot overwrite each other.
+bool saveBlacklist(std::time_t now)
+{
+   std::ostringstream content;
+   for (const auto &entry : blacklistedIps)
+   {
+      if (entry.second > now)
+      {
+         content << entry.first << ' ' << entry.second << '\n';
+      }
+   }
+   std::string temporaryPath = spoolDir + "/.blacklist-XXXXXX";
+   if (!writeTemporaryFile(temporaryPath, content.str()))
+   {
+      return false;
+   }
+   const std::string path = spoolDir + blacklistFileName;
+   if (rename(temporaryPath.c_str(), path.c_str()) == -1)
+   {
+      perror("Could not replace the login blacklist");
+      unlink(temporaryPath.c_str());
+      return false;
+   }
+   return true;
+}
+
+bool authenticateClient(const std::string &clientIp, const std::string &username,
+                        const std::string &password)
+{
+   if (!isValidUsername(username))
+   {
+      return false;
+   }
+
+   // Serialize logins from the same IP, including their LDAP call.
+   const std::size_t slot = std::hash<std::string>{}(clientIp) % loginIpMutexes.size();
+   std::lock_guard<std::mutex> ipLock(loginIpMutexes[slot]);
+   {
+      std::lock_guard<std::mutex> stateLock(loginStateMutex);
+      const auto blocked = blacklistedIps.find(clientIp);
+      if (blocked != blacklistedIps.end())
+      {
+         if (blocked->second > std::time(nullptr))
+         {
+            return false;
+         }
+         blacklistedIps.erase(blocked);
+      }
+   }
+
+   // An empty password is rejected locally, since LDAP permits anonymous binds.
+   const LoginResult result = password.empty() ? LoginResult::rejected : ldapLogin(username, password);
+   if (result == LoginResult::unavailable)
+   {
+      return false;
+   }
+
+   const auto key = std::make_pair(username, clientIp);
+   std::lock_guard<std::mutex> stateLock(loginStateMutex);
+   if (result == LoginResult::accepted)
+   {
+      loginFailures.erase(key);
+      return true;
+   }
+   if (++loginFailures[key] >= maxLoginFailures)
+   {
+      loginFailures.erase(key);
+      const std::time_t now = std::time(nullptr);
+      blacklistedIps[clientIp] = now + blacklistSeconds;
+      if (!saveBlacklist(now))
+      {
+         fprintf(stderr, "Login for %s is blocked, but this ban could not be saved\n", clientIp.c_str());
+      }
+   }
+   return false;
 }
 
 ///////////////////////////////////////////////////////////////
@@ -474,7 +746,7 @@ bool getMailPath(const std::string &username, const std::string &numberText, std
 
 ///////////////////////////////////////////////////////////////
 // LOGIN: <username> <password>  ->  OK / ERR
-void handleLogin(int sock, std::string &loggedInUser)
+void handleLogin(int sock, const std::string &clientIp, std::string &loggedInUser)
 {
    // read both lines first, so the protocol stays in sync even on error
    std::string username, password;
@@ -487,7 +759,8 @@ void handleLogin(int sock, std::string &loggedInUser)
       return;
    }
 
-   if (ldapLogin(username, password))
+   loggedInUser.clear();
+   if (authenticateClient(clientIp, username, password))
    {
       loggedInUser = username; // remember who this client is (session)
       printf("LOGIN ok: '%s'\n", username.c_str());
@@ -557,6 +830,28 @@ bool isValidSubject(const std::string &subject)
 }
 
 ///////////////////////////////////////////////////////////////
+// This lock covers the disk update. Reading commands and replying happen outside it.
+bool deliverMail(const std::string &sender, const std::string &receiver, const std::string &mailContent)
+{
+   const std::string receiverDir = spoolDir + "/" + receiver;
+   const std::string receiverInbox = receiverDir + "/inbox";
+   const std::string senderDir = spoolDir + "/" + sender;
+   const std::string senderSent = senderDir + "/sent";
+
+   std::lock_guard<std::mutex> storageLock(mailStoreMutex);
+   if (!ensureDir(receiverDir) || !ensureDir(receiverInbox) || !saveMail(receiverInbox, mailContent))
+   {
+      return false;
+   }
+   if (!ensureDir(senderDir) || !ensureDir(senderSent) || !saveMail(senderSent, mailContent))
+   {
+      fprintf(stderr, "Mail delivered to '%s', but the sent copy for '%s' could not be saved\n",
+              receiver.c_str(), sender.c_str());
+   }
+   return true;
+}
+
+///////////////////////////////////////////////////////////////
 // SEND: <receiver> <subject> <body lines> "."  (sender = logged-in user)
 void handleSend(int sock, const std::string &sender)
 {
@@ -597,32 +892,12 @@ void handleSend(int sock, const std::string &sender)
       return;
    }
 
-   // ----- 3. create folders (mkdir creates one level -> parent first) -----
-   std::string receiverDir = spoolDir + "/" + receiver;
-   std::string receiverInbox = receiverDir + "/inbox";
-   std::string senderDir = spoolDir + "/" + sender;
-   std::string senderSent = senderDir + "/sent";
-
-   if (!ensureDir(spoolDir) ||
-       !ensureDir(receiverDir) || !ensureDir(receiverInbox))
+   // File content = same order as the protocol, so READ can send it back as is.
+   const std::string mailContent = sender + "\n" + receiver + "\n" + subject + "\n" + body;
+   if (!deliverMail(sender, receiver, mailContent))
    {
       sendAnswer(sock, "ERR\n");
       return;
-   }
-
-   // ----- 4. save to the receiver's inbox, then try the optional sent copy -----
-   // file content = same order as the protocol, so READ can send it back as is
-   std::string mailContent = sender + "\n" + receiver + "\n" + subject + "\n" + body;
-
-   if (!saveMail(receiverInbox, mailContent))
-   {
-      sendAnswer(sock, "ERR\n");
-      return;
-   }
-   if (!ensureDir(senderDir) || !ensureDir(senderSent) || !saveMail(senderSent, mailContent))
-   {
-      fprintf(stderr, "Mail delivered to '%s', but the sent copy for '%s' could not be saved\n",
-              receiver.c_str(), sender.c_str());
    }
 
    // no body in the log: mail content is private
@@ -641,28 +916,29 @@ void handleList(int sock, const std::string &username)
       return;
    }
 
-   std::string inbox = spoolDir + "/" + username + "/inbox";
-   std::vector<int> nums = getMailNumbers(inbox);
-
-   // collect subjects first, count afterwards -> count always matches the lines
    std::vector<std::string> subjects;
-   for (int num : nums)
    {
-      std::ifstream file(inbox + "/" + std::to_string(num));
-      if (!file)
+      std::lock_guard<std::mutex> storageLock(mailStoreMutex);
+      const std::string inbox = spoolDir + "/" + username + "/inbox";
+      for (int num : getMailNumbers(inbox))
       {
-         continue;
-      }
+         std::ifstream file(inbox + "/" + std::to_string(num));
+         if (!file)
+         {
+            continue;
+         }
 
-      std::string line;
-      std::getline(file, line);     // line 1: sender
-      std::getline(file, line);     // line 2: receiver
-      if (std::getline(file, line)) // line 3: subject
-      {
-         subjects.push_back(line);
+         std::string line;
+         std::getline(file, line);     // line 1: sender
+         std::getline(file, line);     // line 2: receiver
+         if (std::getline(file, line)) // line 3: subject
+         {
+            subjects.push_back(line);
+         }
       }
    }
 
+   // The count and the subjects come from the same snapshot.
    std::string answer = std::to_string(subjects.size()) + "\n";
    for (const std::string &subject : subjects)
    {
@@ -682,15 +958,16 @@ void handleRead(int sock, const std::string &username)
       return;
    }
 
-   std::string filePath;
-   if (!getMailPath(username, numberText, filePath))
+   std::ifstream file;
    {
-      sendAnswer(sock, "ERR\n");
-      return;
+      std::lock_guard<std::mutex> storageLock(mailStoreMutex);
+      std::string filePath;
+      if (getMailPath(username, numberText, filePath))
+      {
+         file.open(filePath);
+      }
    }
-
-   std::ifstream file(filePath);
-   if (!file)
+   if (!file.is_open())
    {
       sendAnswer(sock, "ERR\n");
       return;
@@ -701,6 +978,11 @@ void handleRead(int sock, const std::string &username)
    while (std::getline(file, line))
    {
       answer += line + "\n";
+   }
+   if (file.bad())
+   {
+      sendAnswer(sock, "ERR\n");
+      return;
    }
    // protocol adaptation: "." marks the end, so the client knows the mail is complete
    answer += ".\n";
@@ -719,134 +1001,64 @@ void handleDel(int sock, const std::string &username)
       return;
    }
 
-   std::string filePath;
-   if (!getMailPath(username, numberText, filePath))
+   bool deleted = false;
    {
-      sendAnswer(sock, "ERR\n");
-      return;
+      std::lock_guard<std::mutex> storageLock(mailStoreMutex);
+      std::string filePath;
+      if (getMailPath(username, numberText, filePath))
+      {
+         deleted = unlink(filePath.c_str()) == 0;
+         if (!deleted)
+         {
+            perror(("delete failed: " + filePath).c_str());
+         }
+      }
    }
-
-   // unlink = delete a file (system call, see man 2 unlink)
-   if (unlink(filePath.c_str()) == -1)
-   {
-      perror(("delete failed: " + filePath).c_str());
-      sendAnswer(sock, "ERR\n");
-      return;
-   }
-
-   sendAnswer(sock, "OK\n");
+   sendAnswer(sock, deleted ? "OK\n" : "ERR\n");
 }
 
 ///////////////////////////////////////////////////////////////
-void *clientCommunication(void *data)
+void clientCommunication(int sock, const std::string &clientIp)
 {
-   int *current_socket = (int *)data;
    std::string line;
-   std::string loggedInUser; // empty = not logged in yet (one per client, NOT global -> threads later)
+   std::string loggedInUser; // Each client thread has its own session.
 
-   do
+   while (readline(sock, line))
    {
-      /////////////////////////////////////////////////////////////////////////
-      // RECEIVE
-      if (!readline(*current_socket, line))
-      {
-         printf("client closed remote socket\n");
-         break;
-      }
       if (line == "QUIT")
       {
-         break;
+         return;
       }
       else if (line == "LOGIN")
       {
-         handleLogin(*current_socket, loggedInUser);
+         handleLogin(sock, clientIp, loggedInUser);
       }
       else if (loggedInUser.empty())
       {
          // everything except LOGIN and QUIT needs a login first
          printf("Command '%s' rejected: not logged in\n", line.c_str());
-         sendAnswer(*current_socket, "ERR\n");
+         sendAnswer(sock, "ERR\n");
       }
       else if (line == "SEND")
       {
-         handleSend(*current_socket, loggedInUser);
+         handleSend(sock, loggedInUser);
       }
       else if (line == "LIST")
       {
-         handleList(*current_socket, loggedInUser);
+         handleList(sock, loggedInUser);
       }
       else if (line == "READ")
       {
-         handleRead(*current_socket, loggedInUser);
+         handleRead(sock, loggedInUser);
       }
       else if (line == "DEL")
       {
-         handleDel(*current_socket, loggedInUser);
+         handleDel(sock, loggedInUser);
       }
       else
       {
          printf("Unknown command: %s\n", line.c_str());
-         sendAnswer(*current_socket, "ERR\n");
+         sendAnswer(sock, "ERR\n");
       }
-      
-   } while (!abortRequested);
-
-   // closes/frees the descriptor if not already
-   if (*current_socket != -1)
-   {
-      if (shutdown(*current_socket, SHUT_RDWR) == -1)
-      {
-         perror("shutdown new_socket");
-      }
-      if (close(*current_socket) == -1)
-      {
-         perror("close new_socket");
-      }
-      *current_socket = -1;
-   }
-
-   return NULL;
-}
-///////////////////////////////////
-void signalHandler(int sig)
-{
-   if (sig == SIGINT)
-   {
-      printf("abort Requested... "); // ignore error
-      abortRequested = 1;
-      /////////////////////////////////////////////////////////////////////////
-      // With shutdown() one can initiate normal TCP close sequence ignoring
-      // the reference count.
-      // https://beej.us/guide/bgnet/html/#close-and-shutdownget-outta-my-face
-      // https://linux.die.net/man/3/shutdown
-      if (new_socket != -1)
-      {
-         if (shutdown(new_socket, SHUT_RDWR) == -1)
-         {
-            perror("shutdown new_socket");
-         }
-         if (close(new_socket) == -1)
-         {
-            perror("close new_socket");
-         }
-         new_socket = -1;
-      }
-
-      if (create_socket != -1)
-      {
-         if (shutdown(create_socket, SHUT_RDWR) == -1)
-         {
-            perror("shutdown create_socket");
-         }
-         if (close(create_socket) == -1)
-         {
-            perror("close create_socket");
-         }
-         create_socket = -1;
-      }
-   }
-   else
-   {
-      exit(sig);
    }
 }
